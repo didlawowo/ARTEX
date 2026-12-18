@@ -109,6 +109,13 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # setup-go restores the Go module cache into the runner's shared
+          # GOMODCACHE (/cache/go-mod, a node-shared volume). Concurrent shards
+          # on the same node untar the same paths at once: "tar: ... Cannot
+          # open: File exists" (2026-12-18), then a damaged module cache and a
+          # 1h49 test job. Go's own cache is lock-protected and the shared
+          # directory keeps its value across runs, so the save/restore is off.
+          cache: false
       - name: gofmt
         run: |
           files=$(gofmt -l $(git ls-files '*.go'))
@@ -169,6 +176,13 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # setup-go restores the Go module cache into the runner's shared
+          # GOMODCACHE (/cache/go-mod, a node-shared volume). Concurrent shards
+          # on the same node untar the same paths at once: "tar: ... Cannot
+          # open: File exists" (2026-12-18), then a damaged module cache and a
+          # 1h49 test job. Go's own cache is lock-protected and the shared
+          # directory keeps its value across runs, so the save/restore is off.
+          cache: false
       - name: go test -race
         shell: bash
         env:
@@ -233,6 +247,9 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
+          # See the GOMODCACHE note above: the go shards share the node's module
+          # cache, and concurrent save/restore of it corrupts the directory.
+          cache: false
       - name: toolchain in use
         run: go version
       - run: go build ./...
@@ -253,6 +270,13 @@ jobs:
       - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
         with:
           go-version-file: go.mod
+          # setup-go restores the Go module cache into the runner's shared
+          # GOMODCACHE (/cache/go-mod, a node-shared volume). Concurrent shards
+          # on the same node untar the same paths at once: "tar: ... Cannot
+          # open: File exists" (2026-12-18), then a damaged module cache and a
+          # 1h49 test job. Go's own cache is lock-protected and the shared
+          # directory keeps its value across runs, so the save/restore is off.
+          cache: false
           go-package: ./...
 
   shell:
@@ -313,6 +337,13 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # setup-go restores the Go module cache into the runner's shared
+          # GOMODCACHE (/cache/go-mod, a node-shared volume). Concurrent shards
+          # on the same node untar the same paths at once: "tar: ... Cannot
+          # open: File exists" (2026-12-18), then a damaged module cache and a
+          # 1h49 test job. Go's own cache is lock-protected and the shared
+          # directory keeps its value across runs, so the save/restore is off.
+          cache: false
           cache-dependency-path: |
             go.sum
             deploy/helm/test/chartcheck/go.sum
