@@ -261,12 +261,14 @@ jobs:
     runs-on: arc-runner-artex
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install shellcheck
+      - name: Install shellcheck and zip
         # Preinstalled on the hosted ubuntu image, absent from the self-hosted
-        # runner image. APT goes through the cluster's apt-cacher-ng proxy.
+        # runner image. shellcheck for the step below, zip for the packaging
+        # test: build.sh refuses ARTEX_PACKAGE=1 without it ("packaging
+        # requires zip"). APT goes through the cluster's apt-cacher-ng proxy.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck
+          sudo apt-get install -y --no-install-recommends shellcheck zip
       # -S warning: the scripts currently have only info-level notes
       # (intentional A && B || C chains in update.sh, an unquoted glob in
       # backup.sh's prune), so fail on warnings.
@@ -351,7 +353,9 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.jepa == 'true') }}
     runs-on: arc-runner-artex
-    timeout-minutes: 20
+    # 30 rather than 20: an ephemeral runner has no warm uv cache, and the model
+    # extra took 12 min to download on 2026-12-18 before pytest even started.
+    timeout-minutes: 30
     permissions:
       contents: read
     defaults:
@@ -379,9 +383,26 @@ jobs:
           install -m 0755 "$RUNNER_TEMP/uv-x86_64-unknown-linux-gnu/uv" "$bin/uv"
           echo "$bin" >> "$GITHUB_PATH"
       - run: uv --version
+      # An ephemeral runner starts with an empty uv cache and the model extra is
+      # a multi-gigabyte download (12 min measured on 2026-12-18): pay it once
+      # per lock. The key follows uv.lock, so a lock change starts a new cache.
+      - name: Cache the uv download cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ hashFiles('jepa_service/uv.lock') }}
       # uv.lock follows pyproject.toml, and requirements.lock, which the image
       # installs with --require-hashes, is the export of uv.lock.
-      - name: lock files are up to date
+      - name: lock files are up to date (against PyPI, not the runner mirror)
+        # The homelab runners hand uv their local PyPI mirror through
+        # UV_DEFAULT_INDEX. Its index metadata differs enough from PyPI that
+        # `uv lock --check` rewrites the lock the upstream CI accepts: the job
+        # failed on 2026-12-18 with "The lockfile at uv.lock needs to be
+        # updated", while the same check passes locally with the same uv 0.13.6
+        # and the public index. Only this check reads pypi.org; the sync below
+        # keeps the mirror, whose cache is faster than a cold PyPI download.
+        env:
+          UV_DEFAULT_INDEX: https://pypi.org/simple
         run: |
           uv lock --check
           uv export --quiet --frozen --no-dev --extra model --no-emit-project --no-header --format requirements-txt -o "$RUNNER_TEMP/requirements.lock"

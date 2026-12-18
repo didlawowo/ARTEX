@@ -24,6 +24,13 @@ name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
+# Regenerate uv.lock against the public index, never against the mirror the
+# homelab CI runners set through UV_DEFAULT_INDEX: that mirror serves slightly
+# different metadata, so a lock written through it is rewritten here and fails
+# `uv lock --check`. The env variable wins over this file, hence the explicit
+# override on the CI step that checks the lock.
+#   uv lock --default-index https://pypi.org/simple
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
