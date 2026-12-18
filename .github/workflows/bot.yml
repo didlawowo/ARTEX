@@ -19,11 +19,16 @@ jobs:
     # and the runners are the homelab's: anyone could open an issue or a comment
     # and make the bot run on them. Only the owner (and a future collaborator)
     # may trigger it here; the visitor triage lives upstream, unchanged.
+    #
+    # One branch per event on purpose: on an issue_comment, issue.author_association
+    # is the association of the ISSUE author, not of the commenter, so a single
+    # chained expression would let a visitor commenting under the owner's issue
+    # through. Keep every continuation line at the same indentation: a deeper one
+    # is not folded, and the expression then carries literal newlines.
     if: >
-      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
-        github.event.comment.author_association ||
-        github.event.issue.author_association ||
-        github.event.pull_request.author_association) &&
+      ((github.event_name == 'issues' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)) ||
+      (github.event_name == 'issue_comment' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
+      (github.event_name == 'pull_request' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) &&
       github.actor != 'BaaRai' &&
       github.actor != 'github-actions[bot]' &&
       github.actor != 'dependabot[bot]'
