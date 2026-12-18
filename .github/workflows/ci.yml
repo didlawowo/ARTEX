@@ -344,6 +344,9 @@ jobs:
           # 1h49 test job. Go's own cache is lock-protected and the shared
           # directory keeps its value across runs, so the save/restore is off.
           cache: false
+          # Inerte tant que le cache de l'action est coupé : la clé ne sert qu'à
+          # l'action. Gardé pour la réactivation, quand la course sur le volume
+          # partagé sera réglée à la source (répertoire de cache par pod).
           cache-dependency-path: |
             go.sum
             deploy/helm/test/chartcheck/go.sum
