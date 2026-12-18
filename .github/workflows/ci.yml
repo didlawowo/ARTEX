@@ -393,7 +393,7 @@ jobs:
           key: uv-${{ runner.os }}-${{ hashFiles('jepa_service/uv.lock') }}
       # uv.lock follows pyproject.toml, and requirements.lock, which the image
       # installs with --require-hashes, is the export of uv.lock.
-      - name: lock files are up to date
+      - name: lock files are up to date (against PyPI, not the runner mirror)
         # The homelab runners hand uv their local PyPI mirror through
         # UV_DEFAULT_INDEX. Its index metadata differs enough from PyPI that
         # `uv lock --check` rewrites the lock the upstream CI accepts: the job
