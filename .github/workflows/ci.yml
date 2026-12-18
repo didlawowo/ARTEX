@@ -351,7 +351,9 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.jepa == 'true') }}
     runs-on: arc-runner-artex
-    timeout-minutes: 20
+    # 30 rather than 20: an ephemeral runner has no warm uv cache, and the model
+    # extra took 12 min to download on 2026-12-18 before pytest even started.
+    timeout-minutes: 30
     permissions:
       contents: read
     defaults:
@@ -382,6 +384,15 @@ jobs:
       # uv.lock follows pyproject.toml, and requirements.lock, which the image
       # installs with --require-hashes, is the export of uv.lock.
       - name: lock files are up to date
+        # The homelab runners hand uv their local PyPI mirror through
+        # UV_DEFAULT_INDEX. Its index metadata differs enough from PyPI that
+        # `uv lock --check` rewrites the lock the upstream CI accepts: the job
+        # failed on 2026-12-18 with "The lockfile at uv.lock needs to be
+        # updated", while the same check passes locally with the same uv 0.13.6
+        # and the public index. Only this check reads pypi.org; the sync below
+        # keeps the mirror, whose cache is faster than a cold PyPI download.
+        env:
+          UV_DEFAULT_INDEX: https://pypi.org/simple
         run: |
           uv lock --check
           uv export --quiet --frozen --no-dev --extra model --no-emit-project --no-header --format requirements-txt -o "$RUNNER_TEMP/requirements.lock"
