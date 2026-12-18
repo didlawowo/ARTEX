@@ -261,12 +261,14 @@ jobs:
     runs-on: arc-runner-artex
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install shellcheck
+      - name: Install shellcheck and zip
         # Preinstalled on the hosted ubuntu image, absent from the self-hosted
-        # runner image. APT goes through the cluster's apt-cacher-ng proxy.
+        # runner image. shellcheck for the step below, zip for the packaging
+        # test: build.sh refuses ARTEX_PACKAGE=1 without it ("packaging
+        # requires zip"). APT goes through the cluster's apt-cacher-ng proxy.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck
+          sudo apt-get install -y --no-install-recommends shellcheck zip
       # -S warning: the scripts currently have only info-level notes
       # (intentional A && B || C chains in update.sh, an unquoted glob in
       # backup.sh's prune), so fail on warnings.
