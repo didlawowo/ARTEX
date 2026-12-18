@@ -239,6 +239,9 @@ postgres:
     limits:
       cpu: "1"
       memory: 1Gi
+  # Scheduling of the bundled database pod.
+  nodeSelector: {}
+  tolerations: []
   external:
     host: ""
     port: 5432
