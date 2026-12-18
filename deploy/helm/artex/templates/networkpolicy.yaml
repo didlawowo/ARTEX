@@ -50,6 +50,32 @@ spec:
         - ipBlock:
             cidr: {{ . }}
         {{- end }}
+{{- if .Values.networkPolicy.ciliumApiServer }}
+---
+# On Cilium, ipBlock rules may not select the API server: its endpoints carry
+# the kube-apiserver identity, not a world identity CIDRs apply to (default
+# policy-cidr-match-mode). This additive allow lets the runner reach it on the
+# same ports; the runner's other traffic stays under the policy above.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ $full }}-runner-apiserver
+  labels:
+    {{- include "artex.labels" (list . "runner") | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      {{- include "artex.selector" (list . "runner") | nindent 6 }}
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "6443"
+              protocol: TCP
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
 ---
 # No traffic for any other pod of the release unless a policy below allows it.

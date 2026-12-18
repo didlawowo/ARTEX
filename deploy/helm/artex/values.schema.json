@@ -197,6 +197,8 @@
           }
         },
         "resources": { "$ref": "#/definitions/resources" },
+        "nodeSelector": { "type": "object" },
+        "tolerations": { "type": "array" },
         "external": {
           "type": "object",
           "additionalProperties": false,
@@ -216,7 +218,8 @@
         "panelIngressFrom": { "$ref": "#/definitions/peers" },
         "recordingProxyFrom": { "$ref": "#/definitions/peers" },
         "panelEgressTo": { "$ref": "#/definitions/peers" },
-        "apiServerCIDRs": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "$ref": "#/definitions/cidr" } }
+        "apiServerCIDRs": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "$ref": "#/definitions/cidr" } },
+        "ciliumApiServer": { "type": "boolean" }
       }
     },
     "ingress": {

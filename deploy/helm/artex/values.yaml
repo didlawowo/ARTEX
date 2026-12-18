@@ -239,6 +239,9 @@ postgres:
     limits:
       cpu: "1"
       memory: 1Gi
+  # Scheduling of the bundled database pod.
+  nodeSelector: {}
+  tolerations: []
   external:
     host: ""
     port: 5432
@@ -268,9 +271,13 @@ networkPolicy:
   # The Service IP must be here or in sandbox.clusterCIDRs, or the admission
   # policy refuses the egress proxy pods. On Cilium, ipBlock rules may not
   # match the API server (policy-cidr-match-mode): if the runner cannot reach
-  # it, allow it with a CiliumNetworkPolicy (toEntities: kube-apiserver).
+  # it, set ciliumApiServer below.
   # At most 8.
   apiServerCIDRs: []
+  # Cilium only: also allow the runner to the kube-apiserver entity on 443 and
+  # 6443 with a CiliumNetworkPolicy, for clusters where the ipBlock rules above
+  # do not match the API server. Needs the cilium.io/v2 CRDs.
+  ciliumApiServer: false
 
 ingress:
   enabled: false
