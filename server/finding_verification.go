@@ -16,6 +16,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
+	"github.com/andybalholm/brotli"
 )
 
 // S1 receipt check. A finding is verified only when a proof/verification
@@ -46,20 +47,20 @@ func normalizeEvidenceText(s string) string {
 
 // decodeEvidenceBody undoes the HTTP Content-Encoding declared in respHead on a
 // captured response body, returning at most limit decoded bytes. Only identity
-// and one layer of gzip or deflate are handled. Any other coding, a stacked
+// and one layer of gzip, deflate or br are handled. Any other coding, a stacked
 // coding or a stream that does not decode is an error: the raw bytes are never
 // returned in place of a failed decode.
 func decodeEvidenceBody(respHead string, raw []byte, limit int) (out []byte, truncated bool, err error) {
 	coding := ""
-	for _, line := range strings.Split(respHead, "\n") {
+	for line := range strings.SplitSeq(respHead, "\n") {
 		name, value, ok := strings.Cut(line, ":")
 		if !ok || !strings.EqualFold(strings.TrimSpace(name), "Content-Encoding") {
 			continue
 		}
-		for _, v := range strings.Split(value, ",") {
+		for v := range strings.SplitSeq(value, ",") {
 			switch v = strings.ToLower(strings.TrimSpace(v)); v {
 			case "", "identity":
-			case "gzip", "deflate":
+			case "gzip", "deflate", "br":
 				if coding != "" {
 					return nil, false, fmt.Errorf("unsupported content-encoding: more than one compressed layer")
 				}
@@ -76,6 +77,8 @@ func decodeEvidenceBody(respHead string, raw []byte, limit int) (out []byte, tru
 	switch {
 	case coding == "gzip":
 		zr, err = gzip.NewReader(bytes.NewReader(raw))
+	case coding == "br":
+		zr = brotli.NewReader(bytes.NewReader(raw))
 	case len(raw) >= 2 && raw[0]&0x0f == 8 && raw[0]>>4 <= 7 && (uint(raw[0])<<8|uint(raw[1]))%31 == 0:
 		// HTTP "deflate" is the zlib format (RFC 9110); some servers send a bare
 		// deflate stream instead, told apart by the zlib header.
@@ -138,6 +141,13 @@ func readBoundResponse(store *evidence.Store, snap db.TrafficEvidenceSnapshot) (
 // its bound traffic and the quotes the agent supplied. poe is the declared POE
 // level (0 when absent). It never returns "verified" unless every rule passes.
 func (s *Server) assessFindingVerification(ctx context.Context, findingID int64, poe int, quotes []string) (status, note string) {
+	finding, err := s.m.pg.GetFinding(findingID)
+	if err != nil {
+		return db.VerificationNotAssessed, "finding read error: " + err.Error()
+	}
+	if finding == nil {
+		return db.VerificationNotAssessed, "finding not found"
+	}
 	tr, err := s.m.pg.GetFindingTraffic(ctx, findingID)
 	if err != nil {
 		return db.VerificationNotAssessed, "binding read error: " + err.Error()
@@ -150,6 +160,13 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	}
 	if len(proofs) == 0 {
 		return db.VerificationUnverified, "no proof traffic bound"
+	}
+	if db.IsCORSFinding(finding.VulnClass) {
+		for _, proof := range proofs {
+			if err := db.ValidateCORSProofHeads(proof.Snapshot.ReqHead, proof.Snapshot.RespHead); err != nil {
+				return db.VerificationUnverified, "CORS proof validation failed: " + err.Error()
+			}
+		}
 	}
 	if poe < verificationMinPOE {
 		return db.VerificationUnverified, fmt.Sprintf("POE L%d below L3", poe)

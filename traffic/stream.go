@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/url"
 	"reflect"
 	"strings"
@@ -81,12 +81,12 @@ func (s *sink) SSEStart(f *mproxy.Flow)       { s.startStream(f, "sse") }
 
 func (s *sink) WebSocketMessage(f *mproxy.Flow) {
 	st := s.stream(f)
-	if st == nil || f.WebScoket == nil {
+	if st == nil || f.WebSocket == nil {
 		return
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	s.t.persistStream(st, wsMessagesSince(f.WebScoket, st))
+	s.t.persistStream(st, wsMessagesSince(f.WebSocket, st))
 }
 
 func (s *sink) SSEMessage(f *mproxy.Flow) {
@@ -107,8 +107,8 @@ func (s *sink) WebSocketEnd(f *mproxy.Flow) {
 	st := v.(*streamState)
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if f.WebScoket != nil {
-		s.t.persistStream(st, wsMessagesSince(f.WebScoket, st))
+	if f.WebSocket != nil {
+		s.t.persistStream(st, wsMessagesSince(f.WebSocket, st))
 	}
 	s.t.finishStream(st)
 }
@@ -143,19 +143,23 @@ func (s *sink) startStream(f *mproxy.Flow, kind string) {
 	defer st.mu.Unlock()
 	s.streams.Store(f, st)
 	if f.Request == nil || f.Request.URL == nil || (kind == "sse" && f.Response == nil) {
+		if s.t != nil {
+			s.t.forgetFlowTask(f)
+		}
 		return
 	}
 	rq, rs, lines, res := s.rewriteStream(f, kind)
-	id, err := s.t.recordStreamStart(rq, rs, kind, lines)
+	s.t.forgetFlowStart(f)
+	id, err := s.t.recordStreamStart(rq, rs, kind, lines, s.t.takeFlowTaskID(f))
 	s.applyStreamResponse(f, res)
 	if err != nil {
 		if rewritten, ruleIDs := appliedRules(lines); rewritten {
 			var re *recordError
 			errors.As(err, &re)
-			log.Printf("[traffic] failed to record a rewritten %s stream of %s (%s; rules %v)", kind, f.Request.URL.Hostname(), re.step, ruleIDs)
+			slog.Error("[traffic] failed to record rewritten stream", "kind", kind, "host", f.Request.URL.Hostname(), "step", re.step, "rules", ruleIDs)
 			return
 		}
-		log.Printf("[traffic] failed to record %s stream %s: %v", kind, f.Request.URL, err)
+		slog.Error("[traffic] failed to record stream", "kind", kind, "url", f.Request.URL.String(), "err", err)
 		return
 	}
 	st.id = id
@@ -200,7 +204,7 @@ func lockLib(v any) (unlock func(), ok bool) {
 	mu := libMutex(v)
 	if mu == nil {
 		libMutexMissing.Do(func() {
-			log.Printf("[traffic] go-mitmproxy stream data has no mu field; stream messages are not recorded")
+			slog.Warn("[traffic] go-mitmproxy stream data has no mu field; stream messages are not recorded")
 		})
 		return nil, false
 	}
@@ -297,7 +301,7 @@ func streamDisplayURL(reqMethod string, reqURL *url.URL, kind string) (method, d
 // and the header text in the full-text index. Messages are never indexed. rq
 // is the request the client sent and rs (SSE only) the status and headers the
 // target sent, whatever the rules changed.
-func (t *Traffic) recordStreamStart(rq requestView, rs responseView, kind string, lines []rewrite.TraceLine) (string, error) {
+func (t *Traffic) recordStreamStart(rq requestView, rs responseView, kind string, lines []rewrite.TraceLine, taskID string) (string, error) {
 	now := time.Now()
 	id := t.newExchangeID(now)
 	method, display, tmpl, host, target := rq.method, "", "", "", ""
@@ -331,8 +335,8 @@ func (t *Traffic) recordStreamStart(rq requestView, rs responseView, kind string
 	if _, err := tx.Exec(`DELETE FROM exchange_rewrites WHERE exchange_id=?`, id); err != nil {
 		return "", &recordError{"clearing rewrite trace", err}
 	}
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`, id, now.Unix(), host, method, tmpl, display, status, ct, len(rq.body), 0)
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?)`, id, now.Unix(), host, method, tmpl, display, status, ct, len(rq.body), 0, taskID)
 	if err != nil {
 		return "", &recordError{"writing index", err}
 	}
@@ -403,6 +407,13 @@ func (t *Traffic) persistStream(st *streamState, rows []streamRow) {
 
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
+	// The exchange may have been removed by retention while the stream was
+	// still open. Its rows and blob references would be orphans no later
+	// sweep selects, so drop the rest of this stream.
+	var live int
+	if err := t.db.QueryRow(`SELECT 1 FROM exchanges WHERE id=?`, st.id).Scan(&live); err != nil {
+		return
+	}
 	// Sequence numbers and blob writes come first, as in record(): blob writes are
 	// filesystem work and must not sit inside the SQLite transaction. Holding wmu
 	// keeps gcBlobs from collecting a blob before its reference is committed.
@@ -424,7 +435,7 @@ func (t *Traffic) persistStream(st *streamState, rows []streamRow) {
 
 	tx, err := t.db.Begin()
 	if err != nil {
-		log.Printf("[traffic] failed to record stream messages of %s (beginning transaction): %v", st.id, err)
+		slog.Error("[traffic] failed to record stream messages", "exchange_id", st.id, "step", "begin tx", "err", err)
 		return
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
@@ -436,12 +447,12 @@ func (t *Traffic) persistStream(st *streamState, rows []streamRow) {
 		if _, err := tx.Exec(`INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, st.id, p.seq, p.ts, p.direction, p.kind, p.event, p.eventID, p.retry, p.size,
 			inline, nullIfEmpty(p.body.hash), boolInt(p.truncated)); err != nil {
-			log.Printf("[traffic] failed to record stream message %d of %s: %v", p.seq, st.id, err)
+			slog.Error("[traffic] failed to record stream message", "seq", p.seq, "exchange_id", st.id, "err", err)
 			return
 		}
 		if p.body.hash != "" {
 			if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, p.body.hash, st.id); err != nil {
-				log.Printf("[traffic] failed to record stream message %d of %s (registering blob reference): %v", p.seq, st.id, err)
+				slog.Error("[traffic] failed to register stream message blob ref", "seq", p.seq, "exchange_id", st.id, "err", err)
 				return
 			}
 		}
@@ -449,12 +460,12 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, st.id, p.seq, p.ts, p.direction, p.kind, p.eve
 	if meta != nil {
 		if _, err := tx.Exec(`INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,size,payload)
 VALUES(?,?,?,'meta',0,?,?)`, st.id, metaSeq, time.Now().Unix(), len(meta), meta); err != nil {
-			log.Printf("[traffic] failed to record stream limit marker of %s: %v", st.id, err)
+			slog.Error("[traffic] failed to record stream limit marker", "exchange_id", st.id, "err", err)
 			return
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		log.Printf("[traffic] failed to record stream messages of %s (committing): %v", st.id, err)
+		slog.Error("[traffic] failed to record stream messages", "exchange_id", st.id, "step", "commit", "err", err)
 	}
 }
 
@@ -493,12 +504,12 @@ func (t *Traffic) finishStream(st *streamState) {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	if _, err := t.db.Exec(`UPDATE exchanges SET req_len=?, resp_len=? WHERE id=?`, st.reqBytes, st.respBytes, st.id); err != nil {
-		log.Printf("[traffic] failed to record stream sizes of %s: %v", st.id, err)
+		slog.Error("[traffic] failed to record stream sizes", "exchange_id", st.id, "err", err)
 	}
 	if st.dropped {
 		meta := streamMetaPayload(st)
 		if _, err := t.db.Exec(`UPDATE stream_messages SET payload=?, size=? WHERE exchange_id=? AND direction='meta'`, meta, len(meta), st.id); err != nil {
-			log.Printf("[traffic] failed to update stream limit marker of %s: %v", st.id, err)
+			slog.Error("[traffic] failed to update stream limit marker", "exchange_id", st.id, "err", err)
 		}
 	}
 }
@@ -521,6 +532,15 @@ type StreamMessage struct {
 	Encoding  string `json:"encoding,omitempty"`
 	Blob      string `json:"blob,omitempty"`
 	Truncated bool   `json:"truncated,omitempty"`
+}
+
+// StreamMessagePage keeps row totals for pagination separate from message
+// totals for display. Items and Total include any 'meta' limit marker;
+// MessageTotal counts only recorded WebSocket messages or SSE events.
+type StreamMessagePage struct {
+	Items        []StreamMessage `json:"items"`
+	Total        int             `json:"total"`
+	MessageTotal int             `json:"message_total"`
 }
 
 // StreamMessages returns one page of an exchange's stream messages in order.
@@ -555,9 +575,17 @@ func streamDirectionFilter(direction string) (cond string, args []any, err error
 // The 'meta' row (messages dropped past the recorder's limits) is kept in a
 // filtered page. Seq stays the message's position in the whole stream.
 func (t *Traffic) StreamMessagesByDirection(exchangeID, direction string, offset, limit int) ([]StreamMessage, int, error) {
+	page, err := t.StreamMessagePageByDirection(exchangeID, direction, offset, limit)
+	return page.Items, page.Total, err
+}
+
+// StreamMessagePageByDirection returns the same rows and pagination total as
+// StreamMessagesByDirection, plus a message total that excludes limit markers.
+// Both totals cover the entire filtered stream, regardless of offset or limit.
+func (t *Traffic) StreamMessagePageByDirection(exchangeID, direction string, offset, limit int) (StreamMessagePage, error) {
 	cond, dirArgs, err := streamDirectionFilter(direction)
 	if err != nil {
-		return nil, 0, err
+		return StreamMessagePage{}, err
 	}
 	if limit <= 0 {
 		limit = 50
@@ -568,25 +596,26 @@ func (t *Traffic) StreamMessagesByDirection(exchangeID, direction string, offset
 	if offset < 0 {
 		offset = 0
 	}
-	var total int
+	var page StreamMessagePage
 	args := append([]any{exchangeID}, dirArgs...)
-	if err := t.db.QueryRow(`SELECT COUNT(*) FROM stream_messages WHERE exchange_id=?`+cond, args...).Scan(&total); err != nil {
-		return nil, 0, err
+	if err := t.db.QueryRow(`SELECT COUNT(*), COUNT(CASE WHEN direction <> 'meta' THEN 1 END)
+FROM stream_messages WHERE exchange_id=?`+cond, args...).Scan(&page.Total, &page.MessageTotal); err != nil {
+		return StreamMessagePage{}, err
 	}
 	rows, err := t.db.Query(`SELECT seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated
 FROM stream_messages WHERE exchange_id=?`+cond+` ORDER BY seq LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	if err != nil {
-		return nil, 0, err
+		return StreamMessagePage{}, err
 	}
 	defer rows.Close()
-	out := []StreamMessage{}
+	page.Items = []StreamMessage{}
 	for rows.Next() {
 		var m StreamMessage
 		var payload []byte
 		var blob sql.NullString
 		var truncated int
 		if err := rows.Scan(&m.Seq, &m.TS, &m.Direction, &m.Kind, &m.Event, &m.EventID, &m.Retry, &m.Size, &payload, &blob, &truncated); err != nil {
-			return nil, 0, err
+			return StreamMessagePage{}, err
 		}
 		m.Truncated = truncated != 0
 		m.Blob = blob.String
@@ -610,9 +639,9 @@ FROM stream_messages WHERE exchange_id=?`+cond+` ORDER BY seq LIMIT ? OFFSET ?`,
 		} else {
 			m.Payload = truncateUTF8(payload, streamPreview)
 		}
-		out = append(out, m)
+		page.Items = append(page.Items, m)
 	}
-	return out, total, rows.Err()
+	return page, rows.Err()
 }
 
 // StreamInfo reports how many stream messages an exchange holds and whether it

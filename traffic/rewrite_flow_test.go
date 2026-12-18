@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -175,9 +175,7 @@ func sendThrough(t *testing.T, tr *Traffic, proxyURL, method, target, body strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	for k, vs := range header {
-		req.Header[k] = vs
-	}
+	maps.Copy(req.Header, header)
 	resp, err := proxyClient(t, tr, proxyURL).Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -445,7 +443,7 @@ func TestRewriteTraceFailureRollsBack(t *testing.T) {
 		}
 	}
 	out := logs.String()
-	if !strings.Contains(out, "failed to record a rewritten exchange of 127.0.0.1 (writing rewrite trace; rules [7])") {
+	if !strings.Contains(out, "failed to record rewritten exchange") || !strings.Contains(out, "host=127.0.0.1") || !strings.Contains(out, "rules=[7]") {
 		t.Fatalf("log: %q", out)
 	}
 	for _, leak := range []string{"secret-path", "XYZ123", "client-path", "forced"} {
@@ -458,12 +456,18 @@ func TestRewriteTraceFailureRollsBack(t *testing.T) {
 // A transport error on a rewritten request clears its slot, keeps the host
 // intercepted, and logs neither the URL a rule wrote nor the error text.
 func TestRewriteRequestErrorRedactedAndCleared(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dead := ln.Addr().String()
-	ln.Close()
+	// Hold the target port while forcing a transport error. A closed port can
+	// be reused by startProxy, turning this into a request to the proxy itself.
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack fixture connection: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	t.Cleanup(target.Close)
+	dead := strings.TrimPrefix(target.URL, "http://")
 	tr, _, proxyURL := startProxy(t)
 	logs := captureLog(t)
 	tr.SetRewriteRules(rules(t, nil, nil, rewrite.Rule{ID: 3, Phase: rewrite.PhaseRequest,
@@ -474,10 +478,10 @@ func TestRewriteRequestErrorRedactedAndCleared(t *testing.T) {
 	}
 	waitFor(t, "empty snapshot table", func() bool { e, tb := tr.snaps.counts(); return e == 0 && tb == 0 })
 	out := logs.String()
-	if !strings.Contains(out, "a request to 127.0.0.1 rewritten by rules [3] failed (class transport_error)") {
+	if !strings.Contains(out, "rewritten request failed") || !strings.Contains(out, "host=127.0.0.1") || !strings.Contains(out, "rules=[3]") || !strings.Contains(out, "class=transport_error") {
 		t.Fatalf("log: %q", out)
 	}
-	for _, leak := range []string{"XYZ123", "client-path", dead, "refused"} {
+	for _, leak := range []string{"XYZ123", "client-path", dead, "EOF"} {
 		if strings.Contains(out, leak) {
 			t.Fatalf("log contains %q: %q", leak, out)
 		}
@@ -570,7 +574,7 @@ func TestSnapshotSweepDebounce(t *testing.T) {
 	tb.reserve(key(1), live)
 	tb.tick() // first sweep: none before
 	start := tb.sweeps.Load()
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		tb.requestSweep()
 		tb.tick()
 	}
@@ -616,7 +620,7 @@ func TestSnapshotSweeperStopsOnClose(t *testing.T) {
 // capacity tombstone stands for the flow.
 func TestSnapshotCapacityTombstone(t *testing.T) {
 	tb := newSnapTable()
-	for i := 0; i < maxSnapEntries; i++ {
+	for i := range maxSnapEntries {
 		e, _ := liveEntry(1)
 		if !tb.reserve(key(i), e) {
 			t.Fatalf("reservation %d failed", i)
@@ -638,7 +642,7 @@ func TestSnapshotCapacityTombstone(t *testing.T) {
 
 	// The 64 MiB budget bounds the entries too.
 	tb = newSnapTable()
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		e, _ := liveEntry(1 << 20)
 		if !tb.reserve(key(i), e) {
 			t.Fatalf("reservation %d failed", i)
@@ -935,7 +939,7 @@ func TestRewriteSinkRecoverKeepsFlow(t *testing.T) {
 	if n := countRows(t, tr, "exchanges"); n != 1 {
 		t.Fatalf("%d exchanges", n)
 	}
-	if out := logs.String(); !strings.Contains(out, "class panic") || strings.Contains(out, "/p") {
+	if out := logs.String(); !strings.Contains(out, "class=panic") || strings.Contains(out, "/p") {
 		t.Fatalf("log %q", out)
 	}
 }
@@ -1041,7 +1045,7 @@ func TestRewriteIDCollisionClearsTrace(t *testing.T) {
 		},
 		"recordStreamStart": func(tr *Traffic) {
 			u, _ := url.Parse("https://c.example/ws")
-			f := &mproxy.Flow{Request: &mproxy.Request{Method: "GET", URL: u, Proto: "HTTP/1.1", Header: http.Header{}}, WebScoket: &mproxy.WebSocketData{}}
+			f := &mproxy.Flow{Request: &mproxy.Request{Method: "GET", URL: u, Proto: "HTTP/1.1", Header: http.Header{}}, WebSocket: &mproxy.WebSocketData{}}
 			tr.proxy.Addons[0].(*sink).WebSocketStart(f)
 		},
 	}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -38,10 +39,8 @@ func openScanOutputFromWorkRoot(w *workRoot, path string) (*os.File, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("path is required")
 	}
-	for _, el := range strings.Split(filepath.ToSlash(path), "/") {
-		if el == ".." {
-			return nil, errors.New("path must not contain ..")
-		}
+	if slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
+		return nil, errors.New("path must not contain ..")
 	}
 	rel, err := w.rel(path)
 	if err != nil {
@@ -115,16 +114,25 @@ func openScanOutput(root, path string) (*os.File, error) {
 	return openScanOutputFromWorkRoot(&workRoot{Root: r, dir: absRoot}, path)
 }
 
-func openScanOutputInBase(base, dir, path string) (*os.File, error) {
+func openScanOutputInBase(base, dir, path string) (f *os.File, err error) {
 	if strings.TrimSpace(base) == "" {
 		return openScanOutput(dir, path)
 	}
-	w, err := openWorkRoot(base, dir)
-	if err != nil {
-		return nil, err
+	// The open runs as the executor when the privilege drop is active
+	// (filetools_identity.go); the descriptor is then read by the server.
+	idErr := RunAsFileToolIdentity(func() {
+		w, oerr := openWorkRoot(base, dir)
+		if oerr != nil {
+			err = oerr
+			return
+		}
+		defer w.Close()
+		f, err = openScanOutputFromWorkRoot(w, path)
+	})
+	if idErr != nil {
+		return nil, idErr
 	}
-	defer w.Close()
-	return openScanOutputFromWorkRoot(w, path)
+	return f, err
 }
 
 // ingestScanOutput parses a scanner output file written by the agent's own
@@ -229,7 +237,9 @@ func (t *ToolSet) runScanIngest(ctx context.Context, in json.RawMessage, tc *act
 // comparing it would rewrite the same fact on every run.
 func (t *ToolSet) recordScanFacts(facts []factItem) (written, existing int, errs []string, err error) {
 	seen := map[string]bool{}
-	key := func(summary, detail string) string { return summary + "\x00" + detail }
+	key := func(summary, detail string) string {
+		return quoteHookRefusals(summary) + "\x00" + quoteHookRefusals(detail)
+	}
 	for before, more := int64(0), true; more; {
 		var nodes []*db.Node
 		if nodes, more, err = t.ts.ListByKindPage(db.KindFact, before, 500); err != nil {

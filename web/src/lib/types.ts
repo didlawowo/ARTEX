@@ -3,6 +3,8 @@
 
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
+export type TaskMode = "goal" | "coverage";
+export type CoverageProfile = "web_api" | "auth_access" | "recon_surface" | "android_apk";
 
 export interface Task {
   id: string;
@@ -40,6 +42,20 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // asset coverage feature switch (fixed at creation, on by default); false = do not compute/show coverage
+  task_mode?: TaskMode | string; // "goal" (default) or "coverage" (Active-SLAM frontier mode)
+  coverage_profile?: string; // built-in coverage profile name when in coverage mode
+  coverage_risk_classes?: string[]; // normalized risk classes tracked in coverage mode
+  planning?: TaskPlanning; // planner recovery state; task detail only, absent without a planner_progress row
+  target_gate?: boolean; // target approval gate (opt-in; defaults on for scoped tasks); off = no network-target approval and no target rule enforcement
+  turbo?: boolean; // Turbo mode (on by default): the platform accepts this task's approvals automatically; block rules and network controls still apply
+}
+
+// TaskPlanning is the planner_progress row of GET /tasks/{id}.
+export interface TaskPlanning {
+  state: "active" | "waiting" | "stalled" | "retrying" | "needs_attention" | string;
+  reason: string;
+  failures: number;
+  next_check_at: string | null; // RFC3339; null while waiting for new input or a Resume
 }
 
 export interface TaskCategory {
@@ -332,6 +348,50 @@ export interface CoverageAssetRefs {
   findings: CoverageAssetRef[];
 }
 
+// ---- Active-SLAM coverage frontier (/tasks/{id}/coverage/frontier, /coverage/waive) ----
+export type FrontierCellState = "untested" | "running" | "verified_clean" | "vulnerable" | "waived" | "out_of_scope";
+
+export interface FrontierKey {
+  surface: string;
+  risk_area: string;
+  vector?: string;
+  actor?: string;
+}
+
+export interface FrontierCell extends FrontierKey {
+  requires_device?: boolean;
+  state: FrontierCellState | string;
+  asset_id?: number;
+  intent_id?: number;
+  evidence?: string;
+  waiver_reason?: string;
+  waived_by?: string;
+  updated_at: string;
+}
+
+export interface CoverageFrontierReport {
+  task_mode: TaskMode | string;
+  coverage_profile?: string;
+  coverage_risk_classes: string[];
+  counts_by_state: Record<string, number>;
+  open_count: number;
+  static_open_count?: number;
+  device_open_count?: number;
+  total_count: number;
+  capped?: boolean;
+  top_uncovered: FrontierCell[];
+}
+
+// ---- Scoped fact observation metadata (fact payload observation_scope) ----
+export interface FactObservationScope {
+  host?: string;
+  path?: string;
+  method?: string;
+  actor?: string;
+  status_code?: number;
+  untested_dimensions?: string[];
+}
+
 // ---- Workspace file manager (workDir) ----
 export interface WorkspaceEntry {
   name: string;
@@ -362,8 +422,17 @@ export interface TaskScopeRow {
   domain?: string;
   net?: string;
   value?: string;
-  source: "auto" | "agent" | "manual";
+  source: "auto" | "agent" | "manual" | "turbo";
   reason?: string;
+  approved_by_operator: boolean;
+  expanded?: boolean; // omitted when false (json omitempty)
+}
+
+// One operator-approved egress entry of a task: an approved unexpanded task_scope
+// row or an entry frozen from an approved company grant (task_scope_egress).
+export interface TaskEgressGrant {
+  kind: "domain" | "cidr";
+  value: string;
 }
 
 export type CompanyScopeKind = "domain" | "ip" | "cidr" | "icp" | "keyword";
@@ -456,6 +525,11 @@ export interface TaskGoal {
   state: string; // GoalState
   origin?: string;
   ts: string;
+  // Operator waiver sign-off, present only on a waived (state === "abandoned") goal.
+  waived_by_operator?: boolean;
+  waiver_reason?: string;
+  waived_by?: string;
+  waived_at?: string;
 }
 
 // Operation constraints for the constraint management card (allow=permit / deny=forbid).
@@ -646,6 +720,7 @@ export type ActivityKind =
   | "intent" // LLM-generated exploration objective leading a worker session (UI-synthesized)
   | "round" // planner round boundary marker (engine-emitted)
   | "usage" // live cumulative token usage (per model turn); not rendered
+  | "native_http_response_id" // archived native HTTP observation
   | "llm_switch" // automatic/manual task-level LLM switch
   | "llm_failover" // task-level provider switch / chain exhaustion audit event
   | "intercept_request"; // user-approval request from the intercept layer
@@ -764,6 +839,8 @@ export interface Conversation {
   llm_profile_id?: number;
   pinned?: boolean;
   pinned_at?: string | null;
+  target_gate?: boolean;
+  turbo?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -951,6 +1028,11 @@ export interface TrafficResp {
 
 // Full raw request/response of one exchange (lazy-loaded on row select).
 export interface TrafficDetail {
+  // Which exchange these bodies belong to, and when it was captured (Unix
+  // seconds). The benchmark's R2 check uses them to prove a finding references a
+  // capture from the run window.
+  id?: string;
+  ts?: number;
   req: string;
   resp: string;
   // WebSocket/SSE exchanges carry their messages separately (trafficStream);
@@ -978,9 +1060,13 @@ export interface TrafficStreamMessage {
   truncated?: boolean;
 }
 
+export type TrafficStreamDirection = "" | "c2s" | "s2c";
+
 export interface TrafficStreamPage {
   items: TrafficStreamMessage[];
+  // Pagination includes recording-limit rows; the message count does not.
   total: number;
+  message_total: number;
 }
 
 export interface TrafficReplayHeader {
@@ -1038,6 +1124,9 @@ export interface Settings {
   global_proxy?: string;
   python_interpreter?: string; // python interpreter path for custom script tools (empty = detect at runtime)
   workers?: number; // concurrent worker agent count (default 3); applies to tasks started afterwards
+  // Traffic retention: delete recorded exchanges older than this many days.
+  // 0 (default) keeps traffic forever. Bound finding evidence is unaffected.
+  traffic_retention_days?: number;
   // Task concurrency cap: max simultaneously "running" tasks. Off = unlimited; on, new tasks beyond the limit queue and start automatically when a slot frees up.
   task_concurrency_enabled?: boolean; // false by default
   task_concurrency_limit?: number; // defaults to 5 when enabled
@@ -1153,10 +1242,29 @@ export interface NotificationDelivery {
 }
 
 // ---- LLM config ----
+export interface LLMCachePolicy {
+  platform: string;
+  session_header: string;
+  header_source: string;
+  prompt_cache_key: boolean;
+  cache_key_source: string;
+  recover_session: boolean;
+}
+
+export type LLMPolicyInput = Pick<
+  LLMProfile,
+  "session_header_key" | "session_header_mode" | "session_recovery_mode" | "prompt_cache_key_mode"
+> & { provider: string; base_url: string };
+
+export interface LLMModelLimits {
+  context_window?: number;
+  max_output_tokens?: number;
+}
+
 export interface LLMProfile {
   id: string;
   name: string;
-  format: "openai" | "anthropic" | "openai-responses" | "ollama";
+  format: "openai" | "anthropic" | "openai-responses" | "ollama" | "bedrock-gateway";
   base_url?: string;
   proxy?: string;
   model: string;
@@ -1186,11 +1294,17 @@ export interface LLMProfile {
   // Which request field name carries the cap; only meaningful for format="openai":
   // ""=max_tokens (default) | "max_completion_tokens" (OpenAI reasoning models only accept it)
   max_tokens_field?: string;
-  // Custom session header name: when non-empty every request carries this HTTP header, value = the current session/intent session id.
-  // "" = not sent. For gateways that do prompt caching/sticky routing on a session-id header.
+  // JSON object merged into top-level OpenAI Responses requests.
+  extra_body?: string;
+  // Custom routing header name; session_header_mode controls whether it is used.
   session_header_key?: string;
   // Custom User-Agent: when non-empty, every outbound LLM request overrides its User-Agent header with this value. "" = do not override (keep the default UA).
   user_agent?: string;
+  custom_headers_set?: boolean;
+  session_header_mode?: "auto" | "custom" | "off";
+  session_recovery_mode?: "auto" | "off";
+  prompt_cache_key_mode?: "auto" | "session" | "off";
+
   // This profile's retry overrides (connect / empty response / same-provider safety window). Empty / all zeros = follow the global policy.
   retry?: LLMRetryOverride;
 }
@@ -1418,6 +1532,7 @@ export type AssetInterceptKind =
   | "exact_domain"
   | "exact_ip"
   | "exact_url"
+  | "domain_suffix"
   | "fuzzy_domain"
   | "fuzzy_ip"
   | "fuzzy_url"
@@ -1453,7 +1568,6 @@ export type TaskCredential = TaskCredentialInput & {
   updated_at: string;
 };
 
-
 export interface AssetInterceptRule {
   id: number;
   enabled: boolean;
@@ -1470,7 +1584,7 @@ export interface InterceptPending {
   decision_source?: "rule" | "model" | "unknown" | "";
   // Actor that settled the request, exactly as stored: "" while pending and on
   // rows decided before the column existed (shown as "Legacy").
-  decided_by?: "human" | "rule" | "model" | "system" | "";
+  decided_by?: "human" | "rule" | "model" | "system" | "turbo" | "";
   id: number;
   rule_id?: number;
   conversation_id?: number;
@@ -1530,7 +1644,7 @@ export interface JudgeUsage {
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
   decision_source?: "rule" | "model" | "unknown";
-  decided_by?: "human" | "rule" | "model" | "system";
+  decided_by?: "human" | "rule" | "model" | "system" | "turbo";
 }
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
@@ -1866,4 +1980,93 @@ export interface TamperTraceLine {
 export interface TamperDryRunResult extends TamperDryRunIO {
   changed: boolean;
   lines: TamperTraceLine[] | null;
+}
+
+// ---- Inbound chat bridge (drive ARTEX from a chat app) ----
+export interface ChatBridgeIdentity {
+  id: string;
+  username: string;
+  name: string;
+}
+
+export interface ChatBridgeStatus {
+  // off: disabled or not configured; connecting: checking the token; online: polling; error: see last_error.
+  state: "off" | "connecting" | "online" | "error";
+  bot?: ChatBridgeIdentity;
+  last_error?: string;
+  last_error_at?: string;
+  last_poll_at?: string;
+  last_update_at?: string;
+}
+
+export interface ChatBridge {
+  kind: string;
+  configured: boolean;
+  enabled: boolean;
+  // Masked: credential fields come back as "__masked__…"; sending them back unchanged keeps the stored value.
+  config: Record<string, unknown>;
+  allowed_chats: string[];
+  allowed_users: string[];
+  share_text: boolean;
+  secret_keys: string[];
+  status: ChatBridgeStatus;
+  updated_at?: string;
+}
+
+// ---- shared browser (Function → Browser; server/sharedbrowser.go) ----
+export interface SharedBrowserTab {
+  id: string;
+  url: string;
+  title: string;
+}
+
+export interface SharedBrowserStatus {
+  enabled: boolean;
+  running: boolean;
+  // True when the shared browser runs headed (ARTEX_BROWSER_HEADED plus DISPLAY).
+  headed: boolean;
+  error?: string;
+  tabs: SharedBrowserTab[];
+  viewed: string;
+  // The operator holds control; the agent's browser tools wait.
+  operator: boolean;
+  // Label of the agent run driving the browser, empty when idle.
+  agent: string;
+  profile_scope?: string;
+  captcha?: { kind: string; url: string; since: string };
+  width: number;
+  height: number;
+}
+
+export type SharedBrowserAction =
+  | "take"
+  | "release"
+  | "select_tab"
+  | "goto"
+  | "back"
+  | "forward"
+  | "reload"
+  | "new_tab"
+  | "close_tab";
+
+export interface SharedBrowserInput {
+  kind: "mouse" | "wheel" | "key" | "text";
+  type?: string;
+  x?: number;
+  y?: number;
+  button?: "left" | "middle" | "right" | "none";
+  clickCount?: number;
+  deltaX?: number;
+  deltaY?: number;
+  modifiers?: number;
+  key?: string;
+  code?: string;
+  text?: string;
+  keyCode?: number;
+}
+
+// Compact task/session badge data; full approval details are loaded on demand.
+export interface InterceptPendingSummary {
+  total: number;
+  agents: { agent_name: string; count: number }[];
 }

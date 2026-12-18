@@ -3,6 +3,7 @@ package db
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 	"unicode"
@@ -165,10 +166,10 @@ func ParseAutoScopeLine(line string) (ParsedScope, error) {
 	return ParseScopeInput(ScopeInput{Kind: "keyword", Value: raw})
 }
 
-func scopeHostname(raw string) (string, error) {
+func scopeHostname(raw string) (host string, wildcard bool, err error) {
 	candidate := strings.TrimSpace(raw)
 	if candidate == "" {
-		return "", fmt.Errorf("hostname is empty")
+		return "", false, fmt.Errorf("hostname is empty")
 	}
 	if strings.HasPrefix(candidate, "//") {
 		candidate = "http:" + candidate
@@ -180,38 +181,42 @@ func scopeHostname(raw string) (string, error) {
 		if err == nil {
 			err = fmt.Errorf("missing hostname")
 		}
-		return "", err
+		return "", false, err
 	}
-	host := strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), ".")
+	host = strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), ".")
+	host, wildcard = strings.CutPrefix(host, "*.")
 	if host == "" {
-		return "", fmt.Errorf("hostname is empty")
+		return "", false, fmt.Errorf("hostname is empty")
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return ip.String(), nil
+		if wildcard {
+			return "", false, fmt.Errorf("a wildcard needs a domain, not an IP")
+		}
+		return ip.String(), false, nil
 	}
 	host, err = idna.Lookup.ToASCII(host)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	host = strings.ToLower(host)
 	if len(host) > 253 {
-		return "", fmt.Errorf("domain exceeds 253 characters")
+		return "", false, fmt.Errorf("domain exceeds 253 characters")
 	}
 	labels := strings.Split(host, ".")
 	if len(labels) < 2 {
-		return "", fmt.Errorf("domain needs at least two labels")
+		return "", false, fmt.Errorf("domain needs at least two labels")
 	}
 	for _, label := range labels {
 		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return "", fmt.Errorf("invalid domain label")
+			return "", false, fmt.Errorf("invalid domain label")
 		}
 		for _, r := range label {
 			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-') {
-				return "", fmt.Errorf("domain contains invalid characters")
+				return "", false, fmt.Errorf("domain contains invalid characters")
 			}
 		}
 	}
-	return host, nil
+	return host, wildcard, nil
 }
 
 // ParseScopeLine classifies and validates one scope line (root domain / IP /
@@ -224,15 +229,31 @@ func ParseScopeLine(line string) (ParsedScope, error) {
 		return r, fmt.Errorf("empty line")
 	}
 	// CIDR first because URL parsing treats its slash as a path separator.
-	if _, ipnet, err := net.ParseCIDR(raw); err == nil {
-		ones, bits := ipnet.Mask.Size()
-		if bits == 32 && ones < 16 {
+	if p, err := netip.ParsePrefix(raw); err == nil {
+		p = p.Masked()
+		addr := p.Addr()
+		if addr.Is4In6() {
+			// IPv4-mapped IPv6 ranges (e.g. ::ffff:0.0.0.0/96 or ::ffff:10.0.0.0/104)
+			// must obey the IPv4 /16 floor instead of the IPv6 /32 floor.
+			v4Bits := p.Bits() - 96
+			if v4Bits < 16 {
+				return r, fmt.Errorf("network too broad (IPv4 requires >= /16): %s", raw)
+			}
+			r.Kind, r.Net = "cidr", netip.PrefixFrom(addr.Unmap(), v4Bits).Masked().String()
+			return r, nil
+		}
+		// Reject IPv6 prefixes that swallow the entire ::ffff:0:0/96 IPv4-mapped
+		// space (for example ::/32, ::/64, ::/80).
+		if addr.Is6() && p.Bits() < 96 && p.Contains(netip.MustParseAddr("::ffff:0.0.0.0")) {
+			return r, fmt.Errorf("network too broad (covers IPv4-mapped space): %s", raw)
+		}
+		if addr.Is4() && p.Bits() < 16 {
 			return r, fmt.Errorf("network too broad (IPv4 requires >= /16): %s", raw)
 		}
-		if bits == 128 && ones < 32 {
+		if addr.Is6() && p.Bits() < 32 {
 			return r, fmt.Errorf("network too broad (IPv6 requires >= /32): %s", raw)
 		}
-		r.Kind, r.Net = "cidr", ipnet.String()
+		r.Kind, r.Net = "cidr", p.String()
 		return r, nil
 	}
 	// Single IP.
@@ -245,9 +266,17 @@ func ParseScopeLine(line string) (ParsedScope, error) {
 		}
 		return r, nil
 	}
-	host, err := scopeHostname(raw)
+	host, wildcard, err := scopeHostname(raw)
 	if err != nil {
 		return r, fmt.Errorf("not recognizable as a valid domain/IP/CIDR: %s", raw)
+	}
+	// "*.example.com" is how bug bounty programs write a domain and its
+	// subdomains, which is what a domain rule on example.com covers (assets match
+	// on their registrable domain). A deeper wildcard has no such rule yet.
+	if wildcard {
+		if root, err := publicsuffix.EffectiveTLDPlusOne(host); err != nil || root != host {
+			return r, fmt.Errorf("a wildcard is only supported on a registrable domain such as *.example.com: %s", raw)
+		}
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		r.Kind = "ip"

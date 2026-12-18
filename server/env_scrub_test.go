@@ -39,6 +39,24 @@ func TestScrubSecretEnvHidesSecretsFromChildren(t *testing.T) {
 	}
 }
 
+func TestScrubSecretEnvClearsBedrockGatewayCredentials(t *testing.T) {
+	// Preserve every startup secret that ScrubSecretEnv may unset for later tests.
+	for _, k := range secretEnv {
+		t.Setenv(k, os.Getenv(k))
+	}
+	// Set these independently of secretEnv so the test catches missing entries.
+	t.Setenv("ARTEX_LLM_API_KEY", "synthetic-gateway-token")
+	t.Setenv("ARTEX_LLM_CUSTOM_HEADERS", "X-Example-Secret: synthetic-header-value")
+
+	ScrubSecretEnv()
+
+	for _, k := range []string{"ARTEX_LLM_API_KEY", "ARTEX_LLM_CUSTOM_HEADERS"} {
+		if _, ok := os.LookupEnv(k); ok {
+			t.Errorf("%s is still set after ScrubSecretEnv", k)
+		}
+	}
+}
+
 // New must apply the options it receives. An earlier version accepted
 // ...Option and never called them, so the binary kept the secrets in the
 // environment while the unit test above still passed.
@@ -101,5 +119,19 @@ func TestSecretEnvCoversCredentialURLs(t *testing.T) {
 	}
 	if strings.Contains(string(out), "proxypass") || strings.Contains(string(out), "apipass") {
 		t.Fatalf("a child process still sees the proxy or endpoint credentials:\n%s", out)
+	}
+}
+
+// The OTLP exporter's headers usually carry the collector credential
+// (Authorization=...). telemetry.Init reads them once at startup, so they are
+// startup secrets like the provider keys.
+func TestOTLPHeadersAreStartupSecrets(t *testing.T) {
+	env := withoutSecretEnv([]string{
+		"OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic czNjcjN0",
+		"OTEL_EXPORTER_OTLP_TRACES_HEADERS=Authorization=Bearer t0k3n",
+		"OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example:4318",
+	})
+	if len(env) != 1 || env[0] != "OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example:4318" {
+		t.Fatalf("environment after sealing = %q, want only the endpoint", env)
 	}
 }

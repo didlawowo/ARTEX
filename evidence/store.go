@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -208,6 +208,15 @@ func (s *Store) TrafficExists(ctx context.Context, trafficID string) (bool, erro
 		return false, errors.New("evidence store unavailable")
 	}
 	return s.Traffic.ExchangeExists(ctx, trafficID)
+}
+
+// TrafficExistsForTask reports whether trafficID exists in the live capture and
+// is owned by taskID. Unowned and cross-task exchanges return false.
+func (s *Store) TrafficExistsForTask(ctx context.Context, taskID int64, trafficID string) (bool, error) {
+	if s == nil {
+		return false, errors.New("evidence store unavailable")
+	}
+	return s.Traffic.ExchangeExistsForTask(ctx, taskID, trafficID)
 }
 
 func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.TrafficRef) (out *db.RecordedFinding, err error) {
@@ -443,7 +452,7 @@ func (s *Store) RunGC(ctx context.Context) {
 			return
 		case now := <-timer.C:
 			if err := s.Collect(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
-				log.Printf("[evidence] cleanup failed: %v", err)
+				slog.Error("[evidence] evidence cleanup failed", "err", err)
 			}
 		}
 	}

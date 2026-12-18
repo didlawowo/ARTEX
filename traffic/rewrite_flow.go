@@ -1,9 +1,11 @@
 package traffic
 
 import (
+	"bytes"
 	"database/sql"
+	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -219,7 +221,7 @@ func (t *snapTable) convertLocked(cost int64) bool {
 	t.tombs++
 	*victim = reqSnap{done: victim.done, rules: victim.rules, host: victim.host, tomb: true, reason: reasonOriginalUnavailable, ruleIDs: ids}
 	t.conversions.Add(1)
-	log.Printf("[traffic] rewrite snapshot of a request to %s (rules %v) released under pressure: its exchange will be recorded as original request unavailable", victim.host, ids)
+	slog.Warn("[traffic] rewrite snapshot released under pressure, exchange recorded as original request unavailable", "host", victim.host, "rules", ids)
 	return true
 }
 
@@ -239,7 +241,7 @@ func (t *snapTable) refuseLocked(k flowKey, e *reqSnap) {
 	}
 	if now := t.now(); now.Sub(t.lastFullLog) >= time.Minute {
 		t.lastFullLog = now
-		log.Printf("[traffic] rewrite snapshot table full: requests are sent without rewriting (%d refused, %d without a trace so far)", t.capacity.Load(), t.tombDrops.Load())
+		slog.Warn("[traffic] rewrite snapshot table full, requests sent without rewriting", "refused", t.capacity.Load(), "without_trace", t.tombDrops.Load())
 	}
 }
 
@@ -461,6 +463,10 @@ func (s *sink) Request(f *mproxy.Flow) {
 		s.bypass.Store(keyOf(f), struct{}{})
 		return
 	}
+	if s.t.bypassRewritesForFlow(f) {
+		s.bypass.Store(keyOf(f), struct{}{})
+		return
+	}
 	set := s.t.rewriteRules.Load()
 	hooks := s.t.tamperHooks.Load()
 	if set.Len(rewrite.PhaseRequest) == 0 && hooks.Len(rewrite.PhaseRequest) == 0 {
@@ -469,7 +475,7 @@ func (s *sink) Request(f *mproxy.Flow) {
 	host := f.Request.URL.Hostname()
 	defer func() {
 		if recover() != nil {
-			log.Printf("[traffic] rewrite rules stopped on a request to %s (class %s): it is sent as the client sent it", host, rewrite.ErrClassPanic)
+			slog.Error("[traffic] rewrite rules panicked on request, sent as-is", "host", host, "class", rewrite.ErrClassPanic)
 		}
 	}()
 	in := rewrite.Input{Request: engineRequest(f.Request), IsBinary: rulesIsBinary}
@@ -496,12 +502,24 @@ func (s *sink) Request(f *mproxy.Flow) {
 	}
 }
 
+// Responseheaders makes fingerprint responses available to their bounded
+// reader immediately. go-mitmproxy otherwise buffers until EOF or 5 MiB before
+// returning the headers to the client.
+func (s *sink) Responseheaders(f *mproxy.Flow) {
+	if s != nil && s.t != nil && s.t.bypassRewritesForFlow(f) {
+		f.Stream = true
+	}
+}
+
 // Response records the exchange and runs the response phase: the exchange
 // keeps the client's request and the target's response, the client gets the
 // rewritten response. Without a slot and without response rules/hooks this is
 // the plain record.
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
+		if s.t != nil {
+			s.t.forgetFlowTask(f)
+		}
 		return
 	}
 	if _, bypassed := s.bypass.LoadAndDelete(keyOf(f)); bypassed {
@@ -526,7 +544,7 @@ func (s *sink) Response(f *mproxy.Flow) {
 		Response: rewrite.Response{Status: rs.status, Header: rs.header, Body: rs.body},
 		IsBinary: rulesIsBinary,
 	})
-	s.t.recordViews(rq, rs, append(lines, res.Lines...))
+	s.t.recordViews(rq, rs, append(lines, res.Lines...), s.t.takeFlowTaskID(f), s.t.takeFlowDurationMs(f))
 	if res.Changed {
 		f.Response.StatusCode, f.Response.Header, f.Response.Body = res.Response.Status, res.Response.Header, res.Response.Body
 	}
@@ -541,7 +559,7 @@ func (s *sink) applyResponse(f *mproxy.Flow, set *rewrite.Set, hooks *HookSet, i
 	defer func() {
 		if recover() != nil {
 			res = rewrite.Result{}
-			log.Printf("[traffic] rewrite rules stopped on a response from %s (class %s): it is sent as the target sent it", f.Request.URL.Hostname(), rewrite.ErrClassPanic)
+			slog.Error("[traffic] rewrite rules panicked on response, sent as-is", "host", f.Request.URL.Hostname(), "class", rewrite.ErrClassPanic)
 		}
 	}()
 	r := set.Apply(rewrite.PhaseResponse, in)
@@ -614,7 +632,7 @@ func (s *sink) applyRequestTrace(f *mproxy.Flow, set *rewrite.Set, hooks *HookSe
 	defer func() {
 		if recover() != nil {
 			lines = nil
-			log.Printf("[traffic] rewrite rules stopped on a request to %s (class %s)", f.Request.URL.Hostname(), rewrite.ErrClassPanic)
+			slog.Error("[traffic] rewrite rules panicked on request", "host", f.Request.URL.Hostname(), "class", rewrite.ErrClassPanic)
 		}
 	}()
 	in := rewrite.Input{Request: req, IsBinary: rulesIsBinary}
@@ -642,23 +660,31 @@ func (s *sink) applyStreamResponse(f *mproxy.Flow, res rewrite.Result) {
 // not the interception, may be at fault. Its log names the host, the error class
 // and the rules, never the URL or the error text.
 func (s *sink) RequestError(f *mproxy.Flow, err error) {
+	fingerprint := false
 	if f != nil {
 		s.bypass.Delete(keyOf(f))
+		if s.t != nil {
+			fingerprint = s.t.reportFingerprintOriginFailure(f, err)
+			s.t.forgetFlowTask(f)
+		}
 		if snap := s.t.snaps.take(keyOf(f)); snap != nil && snap.requestRewritten() {
 			ids := snap.appliedRuleIDs()
 			for _, id := range ids {
 				snap.rules.NoteError(id, rewrite.ErrClassTransport)
 			}
-			log.Printf("[traffic] a request to %s rewritten by rules %v failed (class %s); the host stays intercepted", snap.host, ids, rewrite.ErrClassTransport)
+			slog.Warn("[traffic] rewritten request failed, host stays intercepted", "host", snap.host, "rules", ids, "class", rewrite.ErrClassTransport)
 			return
 		}
+	}
+	if fingerprint {
+		return
 	}
 	s.t.maybePassthrough(f, err)
 }
 
-// StreamResponseModifier passes every body through as received, nil included,
-// without wrapping it. A response that reached the library's stream threshold
-// is never recorded: the slot of its flow, if any, is released here.
+// StreamResponseModifier passes ordinary bodies through as received, nil
+// included, without wrapping them. A response that reached the library's stream
+// threshold is never recorded; fingerprint streams use the bounded recorder.
 func (s *sink) StreamResponseModifier(f *mproxy.Flow, in io.Reader) (out io.Reader) {
 	out = in
 	defer func() {
@@ -669,14 +695,96 @@ func (s *sink) StreamResponseModifier(f *mproxy.Flow, in io.Reader) (out io.Read
 	if s == nil || s.t == nil || f == nil || !f.Stream || f.SSE != nil {
 		return in
 	}
+	if s.t.bypassRewritesForFlow(f) {
+		r := &fingerprintResponseReader{in: in, s: s, f: f}
+		if in == nil {
+			r.record()
+			return nil
+		}
+		if done := f.Done(); done != nil {
+			go func() {
+				<-done
+				r.discard()
+			}()
+		}
+		return r
+	}
 	s.bypass.Delete(keyOf(f))
+	s.t.forgetFlowTask(f)
 	snap := s.t.snaps.take(keyOf(f))
 	if snap == nil {
 		return in
 	}
 	s.t.snaps.largeResponses.Add(1)
-	log.Printf("[traffic] the response to a request to %s with rewrite rules %v reached %d MiB: passed through, not recorded", snap.host, snap.appliedRuleIDs(), libraryStreamBody>>20)
+	slog.Warn("[traffic] large response passed through, not recorded", "host", snap.host, "rules", snap.appliedRuleIDs(), "size_mib", libraryStreamBody>>20)
 	return in
+}
+
+const fingerprintRecordBodyLimit = 256 << 10
+
+// fingerprintResponseReader keeps a complete or body-capped fingerprint
+// exchange while allowing the caller to stop at its existing bound. It does
+// not read ahead or change forwarded bytes; a terminal Read may synchronously
+// write the record. The origin Content-Length remains evidence of what the
+// origin declared; resp_len is the stored prefix length. Exchanges have no
+// generic truncated-response marker.
+type fingerprintResponseReader struct {
+	in   io.Reader
+	s    *sink
+	f    *mproxy.Flow
+	body []byte
+	once sync.Once
+}
+
+func (r *fingerprintResponseReader) Read(p []byte) (int, error) {
+	n, err := r.in.Read(p)
+	if n > 0 && len(r.body) < fingerprintRecordBodyLimit {
+		keep := n
+		if keep > fingerprintRecordBodyLimit-len(r.body) {
+			keep = fingerprintRecordBodyLimit - len(r.body)
+		}
+		r.body = append(r.body, p[:keep]...)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.fail(err)
+	} else if len(r.body) == fingerprintRecordBodyLimit || errors.Is(err, io.EOF) {
+		r.record()
+	}
+	return n, err
+}
+
+func (r *fingerprintResponseReader) cleanup() {
+	r.s.bypass.Delete(keyOf(r.f))
+	r.s.t.snaps.take(keyOf(r.f))
+	r.s.t.forgetFlowTask(r.f)
+}
+
+func (r *fingerprintResponseReader) discard() {
+	r.once.Do(r.cleanup)
+}
+
+func (r *fingerprintResponseReader) fail(err error) {
+	r.once.Do(func() {
+		r.s.t.reportFingerprintOriginFailure(r.f, err)
+		r.cleanup()
+		// go-mitmproxy only logs an error returned by a streaming response
+		// reader, then returns normally from its HTTP handler. Without closing
+		// the downstream connection, net/http writes a clean chunked terminator
+		// and the fingerprint caller mistakes the truncated body for EOF.
+		if c := flowClientConn(r.f); c != nil && c.Conn != nil {
+			_ = c.Conn.Close()
+		}
+	})
+}
+
+func (r *fingerprintResponseReader) record() {
+	r.once.Do(func() {
+		r.s.bypass.Delete(keyOf(r.f))
+		r.s.t.snaps.take(keyOf(r.f))
+		rs := flowResponseView(r.f.Response)
+		rs.body = bytes.Clone(r.body)
+		r.s.t.recordViews(flowRequestView(r.f.Request), rs, nil, r.s.t.takeFlowTaskID(r.f), r.s.t.takeFlowDurationMs(r.f))
+	})
 }
 
 // spillTrace stores the values of the trace lines as record stores bodies.

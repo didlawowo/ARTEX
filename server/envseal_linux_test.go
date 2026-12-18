@@ -55,12 +55,20 @@ func TestSealedEnvironmentHandoff(t *testing.T) {
 		"ARTEX_SECRET_KEY":  "",
 		"ANTHROPIC_API_KEY": "sk-ant-test",
 		"OPENAI_API_KEY":    "=leading-equals",
+		// The Bedrock gateway reads a bearer token and supports multiline headers.
+		"ARTEX_LLM_API_KEY":        "synthetic-gateway-token",
+		"ARTEX_LLM_CUSTOM_HEADERS": "X-Example-Secret: synthetic-header-value\nX-Example-Route: demo",
 		// Proxy and endpoint URLs can carry credentials in their userinfo.
 		"ARTEX_LLM_PROXY":                    "http://proxyuser:proxypass@proxy.internal:3128",
 		"ARTEX_LLM_BASE_URL":                 "https://apiuser:apipass@llm.internal/v1",
 		"ARTEX_ARCHIVE_S3_ACCESS_KEY_ID":     "AKIATESTONLY",
 		"ARTEX_ARCHIVE_S3_SECRET_ACCESS_KEY": "s3-secret-test",
 		"ARTEX_ARCHIVE_S3_SESSION_TOKEN":     "",
+		// The bearer token of the world model service.
+		"ARTEX_JEPA_TOKEN": "synthetic-world-model-token",
+		// The OTLP exporter's headers, which usually carry the collector's credential.
+		"OTEL_EXPORTER_OTLP_HEADERS":        "Authorization=Basic c3ludGhldGljOnRlc3Q=",
+		"OTEL_EXPORTER_OTLP_TRACES_HEADERS": "Authorization=Bearer synthetic-collector-token",
 		// Ambient AWS credentials the archive store reads when it has no override.
 		"AWS_ACCESS_KEY_ID":                      "AKIAAMBIENTTEST",
 		"AWS_ACCESS_KEY":                         "AKIAALTERNATETEST",
@@ -90,7 +98,7 @@ func TestSealedEnvironmentHandoff(t *testing.T) {
 	got := map[string]string{}
 	seen := map[string]bool{}
 	done := false
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		if !strings.HasPrefix(line, "SEAL ") {
 			continue
 		}
