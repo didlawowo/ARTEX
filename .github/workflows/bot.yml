@@ -15,14 +15,18 @@ permissions:
 
 jobs:
   reply:
-    # Issue opening is always handled (the maintainer gets silent labeling,
-    # visitors get the full triage). Comments and PRs serve visitors only:
-    # never react to the maintainer, to bots, or to itself.
+    # Upstream this job triages visitors. In this fork the repository is public
+    # and the runners are the homelab's: anyone could open an issue or a comment
+    # and make the bot run on them. Only the owner (and a future collaborator)
+    # may trigger it here; the visitor triage lives upstream, unchanged.
     if: >
-      github.event_name == 'issues' ||
-      (github.actor != 'BaaRai' &&
-       github.actor != 'github-actions[bot]' &&
-       github.actor != 'dependabot[bot]')
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+        github.event.comment.author_association ||
+        github.event.issue.author_association ||
+        github.event.pull_request.author_association) &&
+      github.actor != 'BaaRai' &&
+      github.actor != 'github-actions[bot]' &&
+      github.actor != 'dependabot[bot]'
     runs-on: arc-runner-artex
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
