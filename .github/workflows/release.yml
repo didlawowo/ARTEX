@@ -53,7 +53,13 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          # setup-go restores the Go module cache into the runner's shared
+          # GOMODCACHE (/cache/go-mod, a node-shared volume). Concurrent shards
+          # on the same node untar the same paths at once: "tar: ... Cannot
+          # open: File exists" (2026-12-18), then a damaged module cache and a
+          # 1h49 test job. Go's own cache is lock-protected and the shared
+          # directory keeps its value across runs, so the save/restore is off.
+          cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-dist
