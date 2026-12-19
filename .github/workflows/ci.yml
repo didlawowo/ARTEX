@@ -206,7 +206,13 @@ jobs:
             echo "::error::No Go packages selected for $SHARD"
             exit 1
           fi
-          go test -race -p 1 "${selected[@]}"
+          # -timeout 30m : la limite par paquet de go test est de 10 min, et le
+          # paquet server la dépasse sur ces runners quand le nœud est chargé
+          # (trois shards en parallèle, plus le dind et les autres jobs). Le
+          # 2026-12-19 : « panic: test timed out after 10m0s » après 18 minutes
+          # de job, sur un paquet qui passe quand le nœud est calme. Sans cette
+          # marge, le rouge reflète la charge du nœud, pas le code.
+          go test -race -timeout 30m -p 1 "${selected[@]}"
 
   # Branch protection requires the exact check name "go". Evaluate it even if
   # a dependency fails or is unexpectedly skipped.
